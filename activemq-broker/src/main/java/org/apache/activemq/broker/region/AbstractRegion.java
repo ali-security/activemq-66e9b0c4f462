@@ -243,9 +243,10 @@ public abstract class AbstractRegion implements Region {
                     ConnectionContext originalContext = sub.getContext() != null ? sub.getContext() : context;
                     dest.addSubscription(originalContext, sub);
                     rc.add(sub);
-                } catch (SecurityException e) {
+                } catch (Exception e) {
                     if (sub.isWildcard()) {
-                        LOG.debug("Subscription denied for " + sub + " to destination " +
+                        LOG.debug("Subscription " + (e instanceof SecurityException ? "denied" : "failed") +
+                            " for " + sub + " to destination " +
                             dest.getActiveMQDestination() +  ": " + e.getMessage());
                     } else {
                         throw e;
