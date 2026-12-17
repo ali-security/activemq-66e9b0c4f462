@@ -88,7 +88,20 @@ public class TempQueue extends Queue implements TempDestination{
         }
         super.addSubscription(context, sub);
     }
-    
+
+    @Override
+    public void removeSubscription(ConnectionContext context, Subscription sub, long lastDeliveredSequenceId) throws Exception {
+        // A subscription refused by addSubscription (for example a consumer of another
+        // connection, or a wildcard consumer matching this temporary queue) was never
+        // added, so there is nothing to clean up and the consumer statistics of this
+        // temporary queue must not be decremented for it
+        if (!getConsumers().contains(sub)) {
+            LOG.debug("{} ignoring removal of subscription that was never added: {}", this, sub);
+            return;
+        }
+        super.removeSubscription(context, sub, lastDeliveredSequenceId);
+    }
+
     @Override
     public void dispose(ConnectionContext context) throws IOException {
         if (this.destinationStatistics.getMessages().getCount() > 0) {

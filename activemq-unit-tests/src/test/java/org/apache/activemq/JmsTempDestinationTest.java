@@ -27,8 +27,15 @@ import java.util.Arrays;
 import java.util.Collection;
 import javax.jms.Destination;
 import org.apache.activemq.broker.BrokerService;
+import org.apache.activemq.broker.region.AbstractRegion;
+import org.apache.activemq.broker.region.QueueRegion;
+import org.apache.activemq.broker.region.RegionBroker;
+import org.apache.activemq.broker.region.TopicRegion;
 import org.apache.activemq.broker.region.policy.PolicyEntry;
 import org.apache.activemq.broker.region.policy.PolicyMap;
+import org.apache.activemq.command.ActiveMQDestination;
+import org.apache.activemq.command.ActiveMQTempQueue;
+import org.apache.activemq.command.ActiveMQTempTopic;
 import org.apache.activemq.command.ConsumerInfo;
 import org.apache.activemq.command.ExceptionResponse;
 import org.apache.activemq.command.Response;
@@ -85,7 +92,7 @@ public class JmsTempDestinationTest {
     private static final Logger LOG = LoggerFactory.getLogger(JmsTempDestinationTest.class);
     private Connection connection;
     private ActiveMQConnectionFactory factory;
-    protected List<Connection> connections = Collections.synchronizedList(new ArrayList<>());
+    protected List<Connection> connections = Collections.synchronizedList(new ArrayList<Connection>());
     private BrokerService brokerService;
     private final boolean allowTempDestinationStealing;
 
@@ -219,8 +226,182 @@ public class JmsTempDestinationTest {
             assertTrue(((ExceptionResponse) result).getException().getMessage()
                     .contains("created by another connection is not permitted"));
         }
+
+        // verify the subscription is properly tracked if allowTempDestinationStealing=true
+        // or cleaned up if allowTempDestinationStealing=false
+        RegionBroker rg = (RegionBroker) brokerService.getRegionBroker();
+        AbstractRegion region = (AbstractRegion) (topic ? rg.getTempTopicRegion() : rg.getTempQueueRegion());
+        assertEquals(tempDestStealing, region.getSubscriptions().containsKey(info.getConsumerId()));
     }
 
+    // A refused attempt to subscribe to a temporary destination of another connection
+    // must not change the consumer statistics of that destination
+    @Test
+    public void testTempDestStealingKeepsConsumerCountQueue() throws Exception {
+        testTempDestStealingKeepsConsumerCount(false);
+    }
+
+    @Test
+    public void testTempDestStealingKeepsConsumerCountTopic() throws Exception {
+        testTempDestStealingKeepsConsumerCount(true);
+    }
+
+    private void testTempDestStealingKeepsConsumerCount(boolean topic) throws Exception {
+        connection.start();
+        Session tempSession = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+        Destination tempDest = createTempDestination(tempSession, topic);
+        MessageConsumer ownerConsumer = tempSession.createConsumer(tempDest);
+        ActiveMQDestination dest = ActiveMQMessageTransformation.transformDestination(tempDest);
+        assertEquals(1, consumerCount(dest, topic));
+
+        ActiveMQConnection otherConnection = (ActiveMQConnection) factory.createConnection();
+        connections.add(otherConnection);
+        ActiveMQSession otherSession = (ActiveMQSession) otherConnection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+
+        for (int i = 0; i < 3; i++) {
+            ConsumerInfo info = new ConsumerInfo(otherSession.getNextConsumerId());
+            info.setClientId(otherSession.connection.getClientID());
+            info.setDestination(dest);
+            Object result = otherConnection.getTransport().request(info, 1000);
+            assertEquals(allowTempDestinationStealing, !((Response) result).isException());
+            if (allowTempDestinationStealing) {
+                otherConnection.getTransport().request(info.createRemoveCommand(), 1000);
+            }
+        }
+        assertEquals(1, consumerCount(dest, topic));
+
+        // the owner still receives everything sent to its temporary destination
+        MessageProducer producer = tempSession.createProducer(tempDest);
+        producer.setDeliveryMode(DeliveryMode.NON_PERSISTENT);
+        producer.send(tempSession.createTextMessage("owner"));
+        assertNotNull(ownerConsumer.receive(2000));
+    }
+
+    // A wildcard consumer of another connection must only be added to the temporary
+    // destinations it is allowed to consume from, for destinations that already exist and
+    // for destinations created later, and must not prevent their creation by the owner
+    @Test
+    public void testWildcardTempDestStealingQueue() throws Exception {
+        testWildcardTempDestStealing(false);
+    }
+
+    @Test
+    public void testWildcardTempDestStealingTopic() throws Exception {
+        testWildcardTempDestStealing(true);
+    }
+
+    private void testWildcardTempDestStealing(boolean topic) throws Exception {
+        connection.start();
+        Session tempSession = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+        Destination existingTempDest = createTempDestination(tempSession, topic);
+        MessageConsumer ownerConsumer = tempSession.createConsumer(existingTempDest);
+        ActiveMQDestination existingDest = ActiveMQMessageTransformation.transformDestination(existingTempDest);
+
+        ActiveMQConnection otherConnection = (ActiveMQConnection) factory.createConnection();
+        connections.add(otherConnection);
+        ActiveMQSession otherSession = (ActiveMQSession) otherConnection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+        ActiveMQDestination ownDest = ActiveMQMessageTransformation.transformDestination(
+                createTempDestination(otherSession, topic));
+
+        // Send a direct wildcard ConsumerInfo matching every temporary destination
+        ConsumerInfo info = new ConsumerInfo(otherSession.getNextConsumerId());
+        info.setClientId(otherSession.connection.getClientID());
+        info.setDestination(topic ? new ActiveMQTempTopic(">") : new ActiveMQTempQueue(">"));
+        Object result = otherConnection.getTransport().request(info, 1000);
+        assertTrue(result instanceof Response);
+        assertFalse(((Response) result).isException());
+
+        // the owner can still create temporary destinations
+        ActiveMQDestination newDest = ActiveMQMessageTransformation.transformDestination(
+                createTempDestination(tempSession, topic));
+
+        int stolen = allowTempDestinationStealing ? 1 : 0;
+        assertEquals(1, consumerCount(ownDest, topic));
+        assertEquals(1 + stolen, consumerCount(existingDest, topic));
+        assertEquals(stolen, consumerCount(newDest, topic));
+        AbstractRegion region = tempRegion(topic);
+        assertTrue(region.getSubscriptions().containsKey(info.getConsumerId()));
+
+        if (!allowTempDestinationStealing) {
+            // the owner gets every message sent to its temporary destination
+            MessageProducer producer = tempSession.createProducer(existingTempDest);
+            producer.setDeliveryMode(DeliveryMode.NON_PERSISTENT);
+            for (int i = 0; i < 4; i++) {
+                producer.send(tempSession.createTextMessage("owner-" + i));
+            }
+            for (int i = 0; i < 4; i++) {
+                assertNotNull(ownerConsumer.receive(2000));
+            }
+        }
+
+        // removing the wildcard consumer only removes what it was added to
+        result = otherConnection.getTransport().request(info.createRemoveCommand(), 1000);
+        assertFalse(((Response) result).isException());
+        assertFalse(region.getSubscriptions().containsKey(info.getConsumerId()));
+        assertEquals(0, consumerCount(ownDest, topic));
+        assertEquals(1, consumerCount(existingDest, topic));
+        assertEquals(0, consumerCount(newDest, topic));
+    }
+
+    // A composite consumer of another connection that names a temporary destination it may
+    // not consume from is refused and does not stay attached to any destination
+    @Test
+    public void testCompositeTempDestStealingQueue() throws Exception {
+        testCompositeTempDestStealing(false);
+    }
+
+    @Test
+    public void testCompositeTempDestStealingTopic() throws Exception {
+        testCompositeTempDestStealing(true);
+    }
+
+    private void testCompositeTempDestStealing(boolean topic) throws Exception {
+        connection.start();
+        Session tempSession = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+        ActiveMQDestination victimDest = ActiveMQMessageTransformation.transformDestination(
+                createTempDestination(tempSession, topic));
+
+        ActiveMQConnection otherConnection = (ActiveMQConnection) factory.createConnection();
+        connections.add(otherConnection);
+        ActiveMQSession otherSession = (ActiveMQSession) otherConnection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+        ActiveMQDestination ownDest = ActiveMQMessageTransformation.transformDestination(
+                createTempDestination(otherSession, topic));
+
+        String compositeName = ownDest.getPhysicalName() + "," + victimDest.getPhysicalName();
+        ConsumerInfo info = new ConsumerInfo(otherSession.getNextConsumerId());
+        info.setClientId(otherSession.connection.getClientID());
+        info.setDestination(topic ? new ActiveMQTempTopic(compositeName) : new ActiveMQTempQueue(compositeName));
+        Object result = otherConnection.getTransport().request(info, 1000);
+
+        AbstractRegion region = tempRegion(topic);
+        if (allowTempDestinationStealing) {
+            assertFalse(((Response) result).isException());
+            assertEquals(1, consumerCount(ownDest, topic));
+            assertEquals(1, consumerCount(victimDest, topic));
+            assertTrue(region.getSubscriptions().containsKey(info.getConsumerId()));
+        } else {
+            assertTrue(result instanceof ExceptionResponse);
+            assertTrue(((ExceptionResponse) result).getException() instanceof InvalidDestinationException);
+            assertEquals(0, consumerCount(ownDest, topic));
+            assertEquals(0, consumerCount(victimDest, topic));
+            assertFalse(region.getSubscriptions().containsKey(info.getConsumerId()));
+        }
+    }
+
+    private Destination createTempDestination(Session session, boolean topic) throws JMSException {
+        return topic ? session.createTemporaryTopic() : session.createTemporaryQueue();
+    }
+
+    private AbstractRegion tempRegion(boolean topic) {
+        RegionBroker rg = (RegionBroker) brokerService.getRegionBroker();
+        return (AbstractRegion) (topic ? rg.getTempTopicRegion() : rg.getTempQueueRegion());
+    }
+
+    private long consumerCount(ActiveMQDestination destination, boolean topic) {
+        org.apache.activemq.broker.region.Destination dest = tempRegion(topic).getDestinationMap().get(destination);
+        assertNotNull("no temporary destination " + destination, dest);
+        return dest.getDestinationStatistics().getConsumers().getCount();
+    }
 
     /**
      * Make sure that a temp queue does not drop message if there is an active
